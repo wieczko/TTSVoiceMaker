@@ -95,8 +95,16 @@
         <audio id="result-player" controls></audio>
         <a id="download" download="lektor.wav">Pobierz plik WAV ↓</a>
       </div>
+
+        <hr style="border:0;border-top:1px solid #eeefeb;margin:25px 0">
+
+        <h2 class="step"><span class="number">3</span> Zrób audiobook z PDF</h2>
+        <label class="upload">Wybierz dokument PDF<input id="pdf-file" type="file" accept=".pdf,application/pdf"></label>
+        <p class="hint">Aplikacja przeczyta zaznaczalny tekst z maksymalnie 500 stron. Zeskanowane dokumenty wymagają OCR. Limit pliku: 20 MB, tekstu: 100 000 znaków.</p>
+        <p id="pdf-state" class="sample-state" role="status"></p>
+        <button id="generate-pdf" class="generate" type="button" disabled>Wygeneruj audiobook z PDF</button>
     </section>
-    <footer>Przetwarzanie i generowanie odbywa się lokalnie. Przy pierwszym użyciu aplikacja pobierze model syntezy mowy (wymagane połączenie z internetem). Przed generowaniem zapoznaj się z licencją CPML: wymaga ona zgody na warunki niekomercyjne albo posiadania licencji komercyjnej Coqui. Próbka głosu nie opuszcza komputera. Używaj wyłącznie głosu własnego lub osób, które wyraziły zgodę.</footer>
+    <footer>Przetwarzanie i generowanie odbywa się lokalnie. Przy pierwszym użyciu aplikacja pobierze model syntezy mowy (wymagane połączenie z internetem). Przed generowaniem zapoznaj się z licencją CPML: wymaga ona zgody na warunki niekomercyjne albo posiadania licencji komercyjnej Coqui. Próbka głosu i treść PDF nie opuszczają komputera. Używaj wyłącznie własnego głosu lub próbek osób, które wyraziły zgodę.</footer>
   </main>
   <script>
     const recordButton = document.querySelector("#record");
@@ -109,11 +117,28 @@
     const output = document.querySelector("#output");
     const resultPlayer = document.querySelector("#result-player");
     const downloadLink = document.querySelector("#download");
+    const pdfInput = document.querySelector("#pdf-file");
+    const pdfState = document.querySelector("#pdf-state");
+    const pdfButton = document.querySelector("#generate-pdf");
     let sampleBlob = null;
     let audioContext = null;
     let processor = null;
     let microphone = null;
     let chunks = [];
+    let pdfFile = null;
+
+    async function blobToBase64(blob) {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.length)));
+      }
+      return btoa(binary);
+    }
+
+    function checkPdfReady() {
+      pdfButton.disabled = !pdfFile || !sampleBlob;
+    }
 
     function setSample(blob, label) {
       if (sampleBlob) URL.revokeObjectURL(samplePlayer.src);
@@ -121,6 +146,7 @@
       samplePlayer.src = URL.createObjectURL(blob);
       samplePlayer.hidden = false;
       sampleState.textContent = `${label} (${(blob.size / 1024).toFixed(0)} KB)`;
+      checkPdfReady();
       statusLine.textContent = "";
       statusLine.classList.remove("error");
     }
@@ -199,9 +225,11 @@
         sampleState.textContent = "Nagranie jest za krótkie. Nagraj co najmniej 3 sekundy (najlepiej 6–30).";
         sampleBlob = null;
         samplePlayer.hidden = true;
+        checkPdfReady();
         return;
       }
       setSample(encodeWav(resampled, targetRate), `Nagranie gotowe (${seconds.toFixed(1)} s)`);
+      checkPdfReady();
     });
 
     fileInput.addEventListener("change", async () => {
@@ -213,6 +241,7 @@
         return;
       }
       setSample(file, `Wybrany plik: ${file.name}`);
+      checkPdfReady();
     });
 
     textInput.addEventListener("input", () => {
@@ -231,16 +260,11 @@
       if (!document.querySelector("#license-consent").checked) { showError("Przeczytaj i zaakceptuj warunki licencji modelu XTTS."); return; }
       const button = event.currentTarget;
       button.disabled = true;
+      pdfButton.disabled = true;
       output.hidden = true;
       statusLine.classList.remove("error");
       statusLine.textContent = "Przygotowywanie modelu i generowanie nagrania. Pierwsze uruchomienie może potrwać kilka minut…";
       try {
-        const sample = await sampleBlob.arrayBuffer();
-        let binary = "";
-        const bytes = new Uint8Array(sample);
-        for (let i = 0; i < bytes.length; i += 0x8000) {
-          binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.length)));
-        }
         const response = await fetch("/api/synthesize", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -249,7 +273,7 @@
             language: document.querySelector("#language").value,
             consent: document.querySelector("#consent").checked,
             license_consent: document.querySelector("#license-consent").checked,
-            sample: btoa(binary)
+            sample: await blobToBase64(sampleBlob)
           })
         });
         if (!response.ok) {
@@ -259,6 +283,7 @@
         const audio = await response.blob();
         if (downloadLink.href) URL.revokeObjectURL(downloadLink.href);
         downloadLink.href = URL.createObjectURL(audio);
+        downloadLink.download = "lektor.wav";
         resultPlayer.src = downloadLink.href;
         output.hidden = false;
         statusLine.textContent = "Gotowe. Odsłuchaj nagranie lub pobierz plik WAV.";
@@ -266,6 +291,64 @@
         showError(error.message);
       } finally {
         button.disabled = false;
+        checkPdfReady();
+      }
+    });
+
+    pdfInput.addEventListener("change", () => {
+      const file = pdfInput.files[0];
+      if (!file) return;
+      if (file.size > 20 * 1024 * 1024) {
+        pdfFile = null;
+        pdfState.textContent = "Plik PDF przekracza limit 20 MB.";
+        pdfState.style.color = "#a5352c";
+        checkPdfReady();
+        return;
+      }
+      pdfFile = file;
+      pdfState.style.color = "";
+      pdfState.textContent = `Wybrano: ${file.name} (${(file.size / 1024 / 1024).toFixed(1)} MB)`;
+      checkPdfReady();
+    });
+
+    pdfButton.addEventListener("click", async () => {
+      if (!pdfFile) { showError("Najpierw wybierz plik PDF."); return; }
+      if (!sampleBlob) { showError("Najpierw nagraj lub wybierz próbkę głosu."); return; }
+      if (!document.querySelector("#consent").checked) { showError("Potwierdź zgodę na użycie głosu."); return; }
+      if (!document.querySelector("#license-consent").checked) { showError("Przeczytaj i zaakceptuj warunki licencji modelu XTTS."); return; }
+      pdfButton.disabled = true;
+      document.querySelector("#generate").disabled = true;
+      output.hidden = true;
+      statusLine.classList.remove("error");
+      statusLine.textContent = "Odczytuję PDF i generuję audiobook. Dłuższy dokument może być przetwarzany przez kilka minut…";
+      try {
+        const response = await fetch("/api/audiobook", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            language: document.querySelector("#language").value,
+            consent: document.querySelector("#consent").checked,
+            license_consent: document.querySelector("#license-consent").checked,
+            sample: await blobToBase64(sampleBlob),
+            pdf: await blobToBase64(pdfFile)
+          })
+        });
+        if (!response.ok) {
+          const result = await response.json();
+          throw new Error(result.error || `Błąd serwera (${response.status}).`);
+        }
+        const audio = await response.blob();
+        if (downloadLink.href) URL.revokeObjectURL(downloadLink.href);
+        downloadLink.href = URL.createObjectURL(audio);
+        downloadLink.download = "audiobook.wav";
+        resultPlayer.src = downloadLink.href;
+        output.hidden = false;
+        statusLine.textContent = "Audiobook gotowy. Odsłuchaj lub pobierz plik WAV.";
+      } catch (error) {
+        showError(error.message);
+      } finally {
+        checkPdfReady();
+        document.querySelector("#generate").disabled = false;
       }
     });
   </script>

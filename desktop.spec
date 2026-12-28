@@ -7,7 +7,15 @@ from PyInstaller.utils.hooks import collect_all
 datas = [("index.html", ".")]
 binaries = []
 hiddenimports = []
-for package in ("TTS", "torch", "torchaudio", "torchcodec", "transformers", "webview"):
+for package in (
+    "TTS",
+    "torch",
+    "torchaudio",
+    "torchcodec",
+    "transformers",
+    "webview",
+    "pymupdf",
+):
     package_datas, package_binaries, package_hiddenimports = collect_all(package)
     datas += package_datas
     binaries += package_binaries

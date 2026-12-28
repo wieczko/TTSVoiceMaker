@@ -2,3 +2,4 @@ coqui-tts[codec]>=0.27.0,<0.28.0
 transformers>=4.57,<5.0
 torch>=2.0
 torchaudio>=2.0
+PyMuPDF>=1.24,<2.0

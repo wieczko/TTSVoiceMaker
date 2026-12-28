@@ -10,6 +10,7 @@ import io
 import json
 import os
 import platform
+import re
 import sys
 import tempfile
 import threading
@@ -22,8 +23,12 @@ HOST = "127.0.0.1"
 PORT = 8765
 MODEL_NAME = "tts_models/multilingual/multi-dataset/xtts_v2"
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
-MAX_REQUEST_SIZE = 28 * 1024 * 1024
+MAX_REQUEST_SIZE = 60 * 1024 * 1024
+MAX_UPLOAD_SIZE = 20 * 1024 * 1024
 MAX_TEXT_LENGTH = 500
+MAX_PDF_PAGES = 500
+MAX_PDF_TEXT_LENGTH = 100_000
+TTS_CHUNK_LENGTH = 400
 SUPPORTED_LANGUAGES = {
     "ar", "cs", "de", "en", "es", "fr", "it", "nl", "pl", "pt", "ru", "tr", "zh-cn"
 }
@@ -91,6 +96,106 @@ def validate_wav(sample: bytes) -> None:
         raise ValueError("Nie można odczytać próbki WAV. Wybierz poprawny plik audio.") from error
 
 
+def extract_pdf_text(pdf_data: bytes) -> tuple[str, int]:
+    """Extract bounded, selectable text from a PDF without retaining the document."""
+    import pymupdf as fitz
+
+    try:
+        with fitz.open(stream=pdf_data, filetype="pdf") as document:
+            if document.is_encrypted:
+                raise ValueError("PDF jest chroniony hasłem. Zapisz odblokowaną kopię i spróbuj ponownie.")
+            if not 1 <= document.page_count <= MAX_PDF_PAGES:
+                raise ValueError(f"PDF musi zawierać od 1 do {MAX_PDF_PAGES} stron.")
+
+            page_text = []
+            total_chars = 0
+            for page in document:
+                extracted = page.get_text("text", sort=True)
+                total_chars += len(extracted)
+                if total_chars > MAX_PDF_TEXT_LENGTH:
+                    raise ValueError(
+                        f"Dokument zawiera za dużo tekstu (limit {MAX_PDF_TEXT_LENGTH:,} znaków). "
+                        "Podziel PDF na mniejsze części."
+                    )
+                page_text.append(extracted)
+    except (fitz.FileDataError, fitz.EmptyFileError) as error:
+        raise ValueError("Nie można odczytać PDF. Wybierz poprawny, nieuszkodzony plik.") from error
+
+    text = "\n\n".join(page_text)
+    text = re.sub(r"(?<=[^\W\d_])-\s*\n(?=[^\W\d_])", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"[ \t]*\n[ \t]*", " ", text)
+    text = re.sub(r" {2,}", " ", text).strip()
+    if not text:
+        raise ValueError("PDF nie zawiera zaznaczalnego tekstu. Zeskanowane strony wymagają OCR.")
+    return text, len(page_text)
+
+
+def split_text(text: str, max_length: int = TTS_CHUNK_LENGTH) -> list[str]:
+    """Split document text into sentence-aware chunks supported by XTTS."""
+    chunks = []
+    current = ""
+    for sentence in re.split(r"(?<=[.!?…])\s+|\n+", text):
+        words = sentence.split()
+        for word in words:
+            while len(word) > max_length:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                chunks.append(word[:max_length])
+                word = word[max_length:]
+            if not word:
+                continue
+            candidate = f"{current} {word}".strip()
+            if len(candidate) > max_length and current:
+                chunks.append(current)
+                current = word
+            else:
+                current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def synthesize_wav(
+    tts, sample: bytes, texts: list[str], language: str, directory: Path
+) -> bytes:
+    """Synthesize chunks to temporary WAVs, then join them into one audiobook."""
+    reference = directory / "reference.wav"
+    reference.write_bytes(sample)
+    audio_parts = []
+    for index, text in enumerate(texts):
+        output = directory / f"part-{index:04d}.wav"
+        tts.tts_to_file(
+            text=text,
+            speaker_wav=str(reference),
+            language=language,
+            file_path=str(output),
+        )
+        audio_parts.append(output)
+
+    combined = directory / "combined.wav"
+    with wave.open(str(audio_parts[0]), "rb") as first_part:
+        params = first_part.getparams()
+        with wave.open(str(combined), "wb") as result:
+            result.setparams(params)
+            result.writeframes(first_part.readframes(first_part.getnframes()))
+            for part in audio_parts[1:]:
+                with wave.open(str(part), "rb") as audio:
+                    part_params = audio.getparams()
+                    first_format = (params[0], params[1], params[2], params[4], params[5])
+                    part_format = (
+                        part_params[0],
+                        part_params[1],
+                        part_params[2],
+                        part_params[4],
+                        part_params[5],
+                    )
+                    if part_format != first_format:
+                        raise RuntimeError("Fragmenty syntezy mają niezgodne parametry audio.")
+                    result.writeframes(audio.readframes(audio.getnframes()))
+    return combined.read_bytes()
+
+
 class RequestHandler(BaseHTTPRequestHandler):
     def send_json(self, status: int, payload: dict) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -114,22 +219,19 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(page)
 
     def do_POST(self):
-        if self.path != "/api/synthesize":
+        if self.path not in ("/api/synthesize", "/api/audiobook"):
             self.send_error(404)
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > MAX_REQUEST_SIZE:
-                self.send_json(413, {"error": "Żądanie jest puste lub przekracza limit 25 MB."})
+                self.send_json(413, {"error": "Żądanie jest puste lub przekracza limit 60 MB."})
                 return
             request = json.loads(self.rfile.read(length))
             if not isinstance(request, dict):
                 raise ValueError("Nieprawidłowe dane żądania.")
-            text = request.get("text", "").strip()
             language = request.get("language")
             sample_b64 = request.get("sample")
-            if not isinstance(text, str) or not text or len(text) > MAX_TEXT_LENGTH:
-                raise ValueError(f"Wpisz tekst o długości od 1 do {MAX_TEXT_LENGTH} znaków.")
             if not isinstance(language, str) or language not in SUPPORTED_LANGUAGES:
                 raise ValueError("Wybierz obsługiwany język.")
             if request.get("consent") is not True:
@@ -139,9 +241,26 @@ class RequestHandler(BaseHTTPRequestHandler):
             if not isinstance(sample_b64, str):
                 raise ValueError("Nagraj lub wybierz próbkę głosu.")
             sample = base64.b64decode(sample_b64, validate=True)
-            if len(sample) > 20 * 1024 * 1024:
+            if len(sample) > MAX_UPLOAD_SIZE:
                 raise ValueError("Próbka przekracza limit 20 MB.")
             validate_wav(sample)
+            if self.path == "/api/audiobook":
+                pdf_b64 = request.get("pdf")
+                if not isinstance(pdf_b64, str):
+                    raise ValueError("Wybierz plik PDF.")
+                pdf_data = base64.b64decode(pdf_b64, validate=True)
+                if len(pdf_data) > MAX_UPLOAD_SIZE:
+                    raise ValueError("Plik PDF przekracza limit 20 MB.")
+                text, _ = extract_pdf_text(pdf_data)
+                texts = split_text(text)
+            else:
+                text = request.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("Wpisz tekst do przeczytania.")
+                text = text.strip()
+                if not text or len(text) > MAX_TEXT_LENGTH:
+                    raise ValueError(f"Wpisz tekst o długości od 1 do {MAX_TEXT_LENGTH} znaków.")
+                texts = [text]
         except (ValueError, json.JSONDecodeError, UnicodeDecodeError, binascii.Error) as error:
             self.send_json(400, {"error": str(error)})
             return
@@ -152,23 +271,15 @@ class RequestHandler(BaseHTTPRequestHandler):
                 os.environ["COQUI_TOS_AGREED"] = "1"
                 tts = load_model()
                 with tempfile.TemporaryDirectory(prefix="tts-voice-maker-") as directory:
-                    reference = Path(directory) / "reference.wav"
-                    output = Path(directory) / "narration.wav"
-                    reference.write_bytes(sample)
-                    tts.tts_to_file(
-                        text=text,
-                        speaker_wav=str(reference),
-                        language=language,
-                        file_path=str(output),
-                    )
-                    audio = output.read_bytes()
+                    audio = synthesize_wav(tts, sample, texts, language, Path(directory))
         except Exception as error:
             self.send_json(500, {"error": f"Nie udało się wygenerować nagrania: {error}"})
             return
         self.send_response(200)
         self.send_header("Content-Type", "audio/wav")
         self.send_header("Content-Length", str(len(audio)))
-        self.send_header("Content-Disposition", 'attachment; filename="lektor.wav"')
+        filename = "audiobook.wav" if self.path == "/api/audiobook" else "lektor.wav"
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(audio)

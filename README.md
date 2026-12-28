@@ -13,6 +13,8 @@ lokalnie na komputerze.
 ## Funkcje
 
 - Nagrywanie głosu z mikrofonu albo wczytywanie plików WAV.
+- Konwersja dokumentów PDF na audiobooki WAV; tekst jest odczytywany
+  lokalnie, dzielony na fragmenty i łączony w jeden plik audio.
 - Generowanie mowy na podstawie próbki referencyjnej w 13 językach, w tym
   po polsku.
 - Odsłuch i pobieranie wyniku w formacie WAV.
@@ -67,6 +69,19 @@ i `python app.py`; aplikacja otwiera się pod `http://127.0.0.1:8765`.
 
 Próbka powinna być nieskompresowanym WAV, 16–48 kHz, 1–2 kanały, 3–60 sekund
 i maksymalnie 20 MB. Nagranie z mikrofonu jest konwertowane automatycznie.
+PDF może mieć maksymalnie 20 MB, 500 stron i 100 000 znaków zaznaczalnego
+tekstu. Zeskanowane strony nie są automatycznie rozpoznawane — wymagają OCR.
+
+### Audiobook z PDF
+
+1. Nagraj lub wczytaj próbkę głosu i wybierz język narracji.
+2. Zaznacz zgodę na wykorzystanie głosu i warunki licencji modelu.
+3. Wybierz PDF i naciśnij **Wygeneruj audiobook z PDF**.
+4. Po przetworzeniu odsłuchaj wynik lub pobierz scalony plik `audiobook.wav`.
+
+PDF i próbka są wysyłane wyłącznie do lokalnego procesu aplikacji. Ekstrakcja
+tekstu oraz synteza działają na komputerze użytkownika; skany bez warstwy
+tekstowej trzeba wcześniej poddać OCR narzędziem do rozpoznawania tekstu.
 
 ## Budowanie aplikacji
 
