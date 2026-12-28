@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             artifact: tts-voice-maker-macos
           - os: windows-latest
             artifact: tts-voice-maker-windows
