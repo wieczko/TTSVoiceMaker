@@ -1,0 +1,109 @@
+name: Build desktop applications
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            artifact: tts-voice-maker-macos
+          - os: windows-latest
+            artifact: tts-voice-maker-windows
+          - os: ubuntu-22.04
+            artifact: tts-voice-maker-linux
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-desktop.txt
+
+      - name: Install Linux WebKit dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libavutil-dev libavcodec-dev libavformat-dev \
+            libswresample-dev libswscale-dev libgtk-3-dev libwebkit2gtk-4.0-dev \
+            gir1.2-webkit2-4.0
+
+      - name: Install macOS FFmpeg
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg@8
+
+      - name: Install Windows FFmpeg
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install ffmpeg-shared -y --no-progress
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-desktop.txt
+
+      - name: Build native desktop application
+        run: pyinstaller --noconfirm --clean desktop.spec
+
+      - name: Include setup instructions
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            mkdir -p dist/tts-voice-maker-macos
+            cp -R dist/TTSVoiceMaker.app dist/tts-voice-maker-macos/
+            cp README.md dist/tts-voice-maker-macos/README.txt
+          else
+            cp README.md dist/TTSVoiceMaker/README.txt
+          fi
+
+      - name: Package macOS application
+        if: runner.os == 'macOS'
+        run: ditto -c -k --sequesterRsrc --keepParent dist/tts-voice-maker-macos dist/${{ matrix.artifact }}.zip
+
+      - name: Package Windows application
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist/TTSVoiceMaker -DestinationPath dist/${{ matrix.artifact }}.zip
+
+      - name: Package Linux application
+        if: runner.os == 'Linux'
+        run: tar -czf dist/${{ matrix.artifact }}.tar.gz -C dist TTSVoiceMaker
+
+      - name: Upload desktop application
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download platform builds
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: tts-voice-maker-*
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release-assets/* --generate-notes --verify-tag
