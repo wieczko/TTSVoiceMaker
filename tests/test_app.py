@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -66,12 +67,21 @@ class AppTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "3 do 60 sekund"):
             app.validate_wav(create_wav(duration_seconds=2))
 
+    def test_upload_limits_allow_200_mb_voice_samples_and_keep_pdf_limit(self):
+        self.assertEqual(app.MAX_SAMPLE_SIZE, 200 * 1024 * 1024)
+        self.assertEqual(app.MAX_PDF_SIZE, 20 * 1024 * 1024)
+        self.assertGreaterEqual(
+            app.MAX_REQUEST_SIZE,
+            (app.MAX_SAMPLE_SIZE + app.MAX_PDF_SIZE) * 4 // 3,
+        )
+
     def test_gui_is_served(self):
         with urllib.request.urlopen(self.url) as response:
             self.assertEqual(response.status, 200)
             page = response.read()
             self.assertIn(b"TTS Voice Maker", page)
             self.assertIn(b"/api/audiobook", page)
+            self.assertIn(b"progress-bar", page)
 
     def test_extract_pdf_text_and_split_long_documents(self):
         text, pages = app.extract_pdf_text(create_pdf("Zdanie do audiobooka. " * 40))
@@ -81,7 +91,7 @@ class AppTests(unittest.TestCase):
         self.assertGreater(len(chunks), 1)
         self.assertTrue(all(0 < len(chunk) <= app.TTS_CHUNK_LENGTH for chunk in chunks))
 
-    def test_audiobook_endpoint_joins_synthesized_chunks(self):
+    def test_audiobook_job_reports_progress_and_joins_synthesized_chunks(self):
         pdf = create_pdf("Zdanie do audiobooka. " * 40)
         text, _ = app.extract_pdf_text(pdf)
         expected_chunks = app.split_text(text)
@@ -98,16 +108,65 @@ class AppTests(unittest.TestCase):
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        with patch.object(app, "load_model", return_value=fake_tts):
+        load_model = patch.object(app, "load_model", return_value=fake_tts)
+        load_model.start()
+        try:
             with urllib.request.urlopen(request) as response:
-                self.assertEqual(response.status, 200)
+                self.assertEqual(response.status, 202)
+                job = json.loads(response.read())
+            deadline = time.monotonic() + 5
+            while True:
+                with urllib.request.urlopen(f"{self.url}/api/audiobook/{job['id']}") as response:
+                    status = json.loads(response.read())
+                if status["state"] in ("completed", "failed"):
+                    break
+                self.assertLess(time.monotonic(), deadline, "Audiobook job did not finish in time")
+                time.sleep(0.01)
+            self.assertEqual(status["state"], "completed")
+            self.assertEqual(status["completed"], len(expected_chunks))
+            self.assertEqual(status["total"], len(expected_chunks))
+            with urllib.request.urlopen(f"{self.url}/api/audiobook/{job['id']}/download") as response:
                 self.assertIn("audiobook.wav", response.headers["Content-Disposition"])
                 with wave.open(io.BytesIO(response.read()), "rb") as result:
                     self.assertEqual(
                         result.getnframes(),
                         sum(100 + len(chunk) for chunk in expected_chunks),
                     )
+        finally:
+            load_model.stop()
         self.assertEqual(fake_tts.chunks, expected_chunks)
+
+    def test_audiobook_job_reports_synthesis_errors(self):
+        pdf = create_pdf("Tekst do testu.")
+        payload = {
+            "language": "pl",
+            "sample": base64.b64encode(create_wav()).decode("ascii"),
+            "pdf": base64.b64encode(pdf).decode("ascii"),
+            "consent": True,
+            "license_consent": True,
+        }
+        request = urllib.request.Request(
+            f"{self.url}/api/audiobook",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        load_model = patch.object(app, "load_model", side_effect=RuntimeError("test failure"))
+        load_model.start()
+        try:
+            with urllib.request.urlopen(request) as response:
+                job = json.loads(response.read())
+            deadline = time.monotonic() + 5
+            while True:
+                with urllib.request.urlopen(f"{self.url}/api/audiobook/{job['id']}") as response:
+                    status = json.loads(response.read())
+                if status["state"] in ("completed", "failed"):
+                    break
+                self.assertLess(time.monotonic(), deadline, "Audiobook job did not finish in time")
+                time.sleep(0.01)
+            self.assertEqual(status["state"], "failed")
+            self.assertIn("test failure", status["error"])
+        finally:
+            load_model.stop()
 
     def test_audiobook_rejects_pdf_without_extractable_text(self):
         pdf = create_pdf("")

@@ -45,6 +45,9 @@
     .generate { width: 100%; min-height: 50px; font-size: 15px; }
     .status { min-height: 23px; margin: 15px 0 0; color: #5e655d; font-size: 13px; line-height: 1.5; }
     .status.error { color: #a5352c; }
+    .progress { margin-top: 12px; }
+    .progress progress { display: block; width: 100%; height: 12px; accent-color: #416d49; }
+    .progress-label { display: block; margin-top: 7px; color: #5e655d; font-size: 13px; }
     .output { margin-top: 14px; }
     .output a { display: inline-flex; margin-top: 12px; color: #416d49; font-size: 14px; font-weight: 700; text-decoration: none; }
     .output a:hover { text-decoration: underline; }
@@ -65,7 +68,7 @@
         <button id="stop" class="secondary" type="button" disabled>Zatrzymaj nagrywanie</button>
         <label class="upload">Wybierz plik WAV<input id="file" type="file" accept=".wav,audio/wav"></label>
       </div>
-      <p class="hint">Mów naturalnie przez 6–30 sekund, w cichym miejscu. Możesz też wybrać plik WAV (16–48 kHz, maks. 20 MB).</p>
+      <p class="hint">Mów naturalnie przez 6–30 sekund, w cichym miejscu. Możesz też wybrać plik WAV (16–48 kHz, maks. 200 MB).</p>
       <p id="sample-state" class="sample-state" role="status"></p>
       <audio id="sample-player" controls hidden></audio>
 
@@ -103,6 +106,10 @@
         <p class="hint">Aplikacja przeczyta zaznaczalny tekst z maksymalnie 500 stron. Zeskanowane dokumenty wymagają OCR. Limit pliku: 20 MB, tekstu: 100 000 znaków.</p>
         <p id="pdf-state" class="sample-state" role="status"></p>
         <button id="generate-pdf" class="generate" type="button" disabled>Wygeneruj audiobook z PDF</button>
+        <div id="audiobook-progress" class="progress" hidden>
+          <progress id="progress-bar" max="100" value="0" aria-label="Postęp generowania audiobooka"></progress>
+          <span id="progress-label" class="progress-label" aria-live="polite"></span>
+        </div>
     </section>
     <footer>Przetwarzanie i generowanie odbywa się lokalnie. Przy pierwszym użyciu aplikacja pobierze model syntezy mowy (wymagane połączenie z internetem). Przed generowaniem zapoznaj się z licencją CPML: wymaga ona zgody na warunki niekomercyjne albo posiadania licencji komercyjnej Coqui. Próbka głosu i treść PDF nie opuszczają komputera. Używaj wyłącznie własnego głosu lub próbek osób, które wyraziły zgodę.</footer>
   </main>
@@ -120,6 +127,9 @@
     const pdfInput = document.querySelector("#pdf-file");
     const pdfState = document.querySelector("#pdf-state");
     const pdfButton = document.querySelector("#generate-pdf");
+    const progressContainer = document.querySelector("#audiobook-progress");
+    const progressBar = document.querySelector("#progress-bar");
+    const progressLabel = document.querySelector("#progress-label");
     let sampleBlob = null;
     let audioContext = null;
     let processor = null;
@@ -235,8 +245,8 @@
     fileInput.addEventListener("change", async () => {
       const file = fileInput.files[0];
       if (!file) return;
-      if (file.size > 20 * 1024 * 1024) {
-        showError("Plik przekracza limit 20 MB.");
+      if (file.size > 200 * 1024 * 1024) {
+        showError("Plik przekracza limit 200 MB.");
         fileInput.value = "";
         return;
       }
@@ -319,8 +329,10 @@
       pdfButton.disabled = true;
       document.querySelector("#generate").disabled = true;
       output.hidden = true;
+      progressContainer.hidden = false;
+      progressBar.value = 0;
       statusLine.classList.remove("error");
-      statusLine.textContent = "Odczytuję PDF i generuję audiobook. Dłuższy dokument może być przetwarzany przez kilka minut…";
+      statusLine.textContent = "Odczytuję PDF i przygotowuję zadanie…";
       try {
         const response = await fetch("/api/audiobook", {
           method: "POST",
@@ -337,7 +349,29 @@
           const result = await response.json();
           throw new Error(result.error || `Błąd serwera (${response.status}).`);
         }
-        const audio = await response.blob();
+        const job = await response.json();
+        const startedAt = Date.now();
+        let result;
+        do {
+          result = await (await fetch(`/api/audiobook/${encodeURIComponent(job.id)}`)).json();
+          if (result.error) throw new Error(result.error);
+          progressBar.value = result.percent;
+          progressLabel.textContent = `Ukończono ${result.completed} z ${result.total} fragmentów (${result.percent}%).`;
+          const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+          statusLine.textContent = result.state === "queued"
+            ? `Audiobook czeka w kolejce. Czas oczekiwania: ${elapsed} s.`
+            : result.completed === 0
+              ? `Przygotowuję model i pierwszy fragment. Czas: ${elapsed} s.`
+              : `Generuję audiobook. Czas: ${elapsed} s.`;
+          if (result.state === "failed") throw new Error(result.error || "Generowanie audiobooka nie powiodło się.");
+          if (result.state !== "completed") await new Promise(resolve => setTimeout(resolve, 1000));
+        } while (result.state !== "completed");
+        const downloadResponse = await fetch(`/api/audiobook/${encodeURIComponent(job.id)}/download`);
+        if (!downloadResponse.ok) {
+          const error = await downloadResponse.json();
+          throw new Error(error.error || `Błąd pobierania (${downloadResponse.status}).`);
+        }
+        const audio = await downloadResponse.blob();
         if (downloadLink.href) URL.revokeObjectURL(downloadLink.href);
         downloadLink.href = URL.createObjectURL(audio);
         downloadLink.download = "audiobook.wav";
@@ -347,6 +381,7 @@
       } catch (error) {
         showError(error.message);
       } finally {
+        progressContainer.hidden = true;
         checkPdfReady();
         document.querySelector("#generate").disabled = false;
       }

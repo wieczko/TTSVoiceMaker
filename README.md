@@ -68,7 +68,7 @@ Na Windows aktywuj środowisko poleceniem `.venv\Scripts\activate` zamiast
 i `python app.py`; aplikacja otwiera się pod `http://127.0.0.1:8765`.
 
 Próbka powinna być nieskompresowanym WAV, 16–48 kHz, 1–2 kanały, 3–60 sekund
-i maksymalnie 20 MB. Nagranie z mikrofonu jest konwertowane automatycznie.
+i maksymalnie 200 MB. Nagranie z mikrofonu jest konwertowane automatycznie.
 PDF może mieć maksymalnie 20 MB, 500 stron i 100 000 znaków zaznaczalnego
 tekstu. Zeskanowane strony nie są automatycznie rozpoznawane — wymagają OCR.
 
@@ -77,7 +77,12 @@ tekstu. Zeskanowane strony nie są automatycznie rozpoznawane — wymagają OCR.
 1. Nagraj lub wczytaj próbkę głosu i wybierz język narracji.
 2. Zaznacz zgodę na wykorzystanie głosu i warunki licencji modelu.
 3. Wybierz PDF i naciśnij **Wygeneruj audiobook z PDF**.
-4. Po przetworzeniu odsłuchaj wynik lub pobierz scalony plik `audiobook.wav`.
+4. Obserwuj liczbę ukończonych fragmentów i procent na pasku postępu; po
+   zakończeniu odsłuchaj wynik lub pobierz scalony plik `audiobook.wav`.
+
+Audiobook jest generowany w tle, a aplikacja odświeża postęp po każdym
+fragmencie tekstu. Pierwsze uruchomienie może dłużej przygotowywać model;
+czas syntezy zależy od długości tekstu i wydajności komputera.
 
 PDF i próbka są wysyłane wyłącznie do lokalnego procesu aplikacji. Ekstrakcja
 tekstu oraz synteza działają na komputerze użytkownika; skany bez warstwy
